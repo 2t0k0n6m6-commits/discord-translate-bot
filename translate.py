@@ -1,0 +1,236 @@
+"""Discord 外国語投稿の自動翻訳（GitHub Actions 用）
+
+各チャンネルの最新投稿を読み、日本語以外の投稿を Gemini でまとめて翻訳し、
+元の投稿への返信として投稿する。
+
+処理済みかどうかは「ボットがすでに返信しているか」で判定するため、
+状態ファイルは持たない。
+
+環境変数
+  DISCORD_BOT_TOKEN : ボットのトークン（必須）
+  GEMINI_API_KEY    : Gemini の API キー（必須）
+  DRY_RUN           : true なら投稿せず、訳文をログに出すだけ
+  GEMINI_MODEL      : モデル名（省略時は gemini-flash-lite-latest）
+  WINDOW_MINUTES    : この分数より新しい投稿だけを対象にする（省略時 30）
+"""
+import json
+import os
+import re
+import sys
+import time
+import urllib.error
+import urllib.request
+
+CHANNEL_IDS = {
+    # 英語
+    "1395237960646918224": "英語",
+    "1511782772795248821": "英語2",
+    "1511782947009859584": "英語3",
+    "1512455849547927612": "英語4",
+    "1513228603028934766": "英語5",
+    "1513698183417692351": "英語6",
+    "1499101544505802792": "英語速報",
+    "1511820068265267200": "米レポート",
+    "1279611428508274771": "米国株",
+    "1507391206110527509": "米国株2",
+    "1511788136118878359": "米国株ニュース",
+    "1511795902262808747": "本文",
+    # 半導体
+    "1283398848286425100": "半導体",
+    "1507396032626167938": "半導体3",
+    "1516854763415932979": "半導体4",
+    # 韓国語・中国語
+    "1511801153984266271": "韓国人",
+    "1533486343185764352": "韓国人2",
+    "1534248725143224360": "韓国人3",
+    "1516834417815982140": "台湾人",
+    "1534317089328857129": "台湾ニュース",
+    "1516846340863164546": "中国人",
+}
+
+MAX_PER_RUN = 80          # 1回の実行で翻訳する最大件数
+BATCH_SIZE = 10           # Gemini 1回あたりにまとめる件数
+MIN_LEN_LATIN = 25        # 短い投稿を飛ばす文字数（英語など）
+MIN_LEN_CJK = 12          # 同（漢字・ハングルを含む投稿）
+DEDUP_SIMILARITY = 0.8    # この割合以上似ている投稿は重複とみなす
+DISCORD = "https://discord.com/api/v10"
+DISCORD_EPOCH = 1420070400000
+UA = "DiscordBot (https://github.com, 1.0)"
+
+TOKEN = os.environ.get("DISCORD_BOT_TOKEN", "")
+GKEY = os.environ.get("GEMINI_API_KEY", "")
+DRY = os.environ.get("DRY_RUN", "true").lower() == "true"
+MODEL = os.environ.get("GEMINI_MODEL") or "gemini-flash-lite-latest"
+WINDOW_MIN = int(os.environ.get("WINDOW_MINUTES") or 30)
+
+
+def http(method, url, headers=None, body=None):
+    data = json.dumps(body).encode() if body is not None else None
+    h = {"User-Agent": UA, **(headers or {})}
+    if data is not None:
+        h["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, headers=h, method=method)
+    for attempt in range(3):
+        try:
+            with urllib.request.urlopen(req, timeout=60) as r:
+                return r.status, json.loads(r.read().decode() or "null")
+        except urllib.error.HTTPError as e:
+            text = e.read().decode(errors="replace")
+            if e.code == 429 and attempt < 2:  # 回数制限なら待って再試行
+                try:
+                    wait = float(json.loads(text).get("retry_after", 2))
+                except Exception:
+                    wait = 2
+                time.sleep(min(wait, 30) + 0.5)
+                continue
+            return e.code, text[:300]
+        except Exception as e:  # 通信エラー
+            if attempt < 2:
+                time.sleep(2)
+                continue
+            return 0, str(e)[:300]
+
+
+def discord(method, path, body=None):
+    return http(method, DISCORD + path, {"Authorization": "Bot " + TOKEN}, body)
+
+
+def snowflake_ms(sid):
+    return (int(sid) >> 22) + DISCORD_EPOCH
+
+
+def extract_text(m):
+    parts = []
+    if m.get("content"):
+        parts.append(m["content"])
+    for e in m.get("embeds") or []:
+        d = e.get("description")
+        if d and d not in parts:
+            parts.append(d)
+    s = "\n".join(parts)
+    s = re.sub(r"https?://\S+", " ", s)
+    s = re.sub(r"<a?:\w+:\d+>", " ", s)
+    s = re.sub(r"<@[!&]?\d+>|<#\d+>", " ", s)
+    s = re.sub(r"[ \t]+", " ", s)
+    s = re.sub(r"\n{3,}", "\n\n", s)
+    return s.strip()
+
+
+def is_japanese(s):
+    return re.search(r"[\u3040-\u309F\u30A0-\u30FF]", s) is not None
+
+
+def too_short(s):
+    cjk = re.search(r"[\u4E00-\u9FFF\uAC00-\uD7AF]", s) is not None
+    return len(s) < (MIN_LEN_CJK if cjk else MIN_LEN_LATIN)
+
+
+def normalize(s):
+    s = re.sub(r"\s+", " ", s.lower())
+    return re.sub(r"[^\w\u00C0-\uFFFF ]", "", s).strip()[:60]
+
+
+def similarity(a, b):
+    A = {a[i:i + 2] for i in range(len(a) - 1)}
+    B = {b[i:i + 2] for i in range(len(b) - 1)}
+    u = len(A | B)
+    return len(A & B) / u if u else 0.0
+
+
+def translate(batch):
+    items = [{"i": i, "text": it["text"][:1500]} for i, it in enumerate(batch)]
+    prompt = (
+        "次の投稿を自然な日本語に翻訳してください。\n"
+        "- ティッカー（$NVDA など）、会社名、数値、単位、ハッシュタグ、@ユーザー名はそのまま残す。\n"
+        "- すでに日本語の場合、または翻訳する意味がない場合は ja を空文字にする。\n"
+        '- 説明や前置きは書かず、次の形式の JSON 配列だけを返す: [{"i":0,"ja":"..."}]\n\n'
+        + json.dumps(items, ensure_ascii=False)
+    )
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{MODEL}:generateContent"
+    code, res = http("POST", url, {"x-goog-api-key": GKEY}, {
+        "contents": [{"parts": [{"text": prompt}]}],
+        "generationConfig": {"temperature": 0.2, "responseMimeType": "application/json"},
+    })
+    if code != 200:
+        print(f"Gemini エラー {code} {res}")
+        return None
+    try:
+        arr = json.loads(res["candidates"][0]["content"]["parts"][0]["text"])
+    except Exception as e:
+        print(f"Gemini 解析エラー {e}")
+        return None
+    out = [""] * len(batch)
+    for o in arr:
+        i = o.get("i") if isinstance(o, dict) else None
+        if isinstance(i, int) and 0 <= i < len(out):
+            out[i] = str(o.get("ja") or "").strip()
+    return out
+
+
+def main():
+    if not TOKEN or not GKEY:
+        sys.exit("DISCORD_BOT_TOKEN と GEMINI_API_KEY を設定してください")
+    code, me = discord("GET", "/users/@me")
+    if code != 200:
+        sys.exit(f"ボットの情報を取得できません: {code} {me}")
+    bot_id = me["id"]
+    now_ms = time.time() * 1000
+    cutoff = now_ms - WINDOW_MIN * 60 * 1000
+
+    queue, seen = [], []
+    for ch, name in CHANNEL_IDS.items():
+        code, msgs = discord("GET", f"/channels/{ch}/messages?limit=50")
+        if code != 200:
+            print(f"取得失敗 {name} {code} {msgs}")
+            continue
+        replied = {
+            (m.get("message_reference") or {}).get("message_id")
+            for m in msgs if m["author"]["id"] == bot_id
+        }
+        count = 0
+        for m in sorted(msgs, key=lambda x: int(x["id"])):
+            if m["author"]["id"] == bot_id or m["id"] in replied:
+                continue
+            if snowflake_ms(m["id"]) < cutoff:
+                continue
+            text = extract_text(m)
+            if not text or is_japanese(text) or too_short(text):
+                continue
+            norm = normalize(text)
+            if any(similarity(norm, s) >= DEDUP_SIMILARITY for s in seen):
+                continue
+            seen.append(norm)
+            queue.append({"ch": ch, "name": name, "id": m["id"], "text": text})
+            count += 1
+        print(f"{name}: 新しい投稿 {len(msgs)}件中 翻訳対象 {count}件")
+
+    queue = queue[:MAX_PER_RUN]
+    done = 0
+    for i in range(0, len(queue), BATCH_SIZE):
+        batch = queue[i:i + BATCH_SIZE]
+        out = translate(batch)
+        if out is None:
+            continue
+        for it, ja in zip(batch, out):
+            if not ja:
+                continue
+            done += 1
+            if DRY:
+                print(f"\n[試運転] {it['name']} {it['id']}\n原文: {it['text'][:150]}\n訳文: {ja}")
+                continue
+            content = "🌐 " + ja
+            if len(content) > 1900:
+                content = content[:1900] + "…"
+            code, res = discord("POST", f"/channels/{it['ch']}/messages", {
+                "content": content,
+                "message_reference": {"message_id": it["id"], "fail_if_not_exists": False},
+                "allowed_mentions": {"parse": []},
+            })
+            if code >= 300:
+                print(f"投稿失敗 {it['name']} {code} {res}")
+            time.sleep(0.5)
+    print(f"\n完了: 翻訳 {done}件（{'試運転' if DRY else '投稿済み'}）")
+
+
+if __name__ == "__main__":
+    main()
