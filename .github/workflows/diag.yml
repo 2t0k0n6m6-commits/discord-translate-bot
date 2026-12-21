@@ -1,0 +1,36 @@
+name: Discord診断
+
+on:
+  workflow_dispatch:
+
+jobs:
+  diag:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 各APIの応答を確認する
+        env:
+          DISCORD_BOT_TOKEN: ${{ secrets.DISCORD_BOT_TOKEN }}
+        run: |
+          python3 - <<'EOF'
+          import os, urllib.request, urllib.error
+          token = os.environ.get("DISCORD_BOT_TOKEN", "")
+          if not token:
+              raise SystemExit("DISCORD_BOT_TOKEN が設定されていません")
+          G = "1278691972177072181"
+          CH = "1511820068265267200"
+          paths = ["/users/@me", "/users/@me/guilds", f"/guilds/{G}", f"/channels/{CH}", f"/channels/{CH}/messages?limit=1"]
+          for p in paths:
+              req = urllib.request.Request("https://discord.com/api/v10" + p, headers={
+                  "Authorization": "Bot " + token,
+                  "User-Agent": "DiscordBot (https://github.com, 1.0)",
+              })
+              try:
+                  with urllib.request.urlopen(req, timeout=20) as r:
+                      code, body, ray = r.status, r.read().decode()[:80], r.headers.get("cf-ray", "")
+              except urllib.error.HTTPError as e:
+                  code, body, ray = e.code, e.read().decode()[:80], e.headers.get("cf-ray", "")
+              body = body.replace("\n", " ")
+              if p.endswith("limit=1") and code == 200:
+                  body = "（投稿を1件取得できました）"
+              print(f"DIAG {p} => {code} {body} cf-ray={ray}")
+          EOF
