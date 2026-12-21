@@ -60,7 +60,7 @@ UA = "DiscordBot (https://github.com, 1.0)"
 TOKEN = os.environ.get("DISCORD_BOT_TOKEN", "")
 GKEY = os.environ.get("GEMINI_API_KEY", "")
 DRY = os.environ.get("DRY_RUN", "true").lower() == "true"
-MODEL = os.environ.get("GEMINI_MODEL") or "gemini-flash-lite-latest"
+MODELS = [os.environ.get("GEMINI_MODEL") or "gemini-flash-lite-latest", "gemini-flash-latest"]
 WINDOW_MIN = int(os.environ.get("WINDOW_MINUTES") or 30)
 
 
@@ -82,6 +82,9 @@ def http(method, url, headers=None, body=None):
                 except Exception:
                     wait = 2
                 time.sleep(min(wait, 30) + 0.5)
+                continue
+            if e.code in (500, 502, 503, 504) and attempt < 2:  # 混雑なら少し待って再試行
+                time.sleep(5 * (attempt + 1))
                 continue
             return e.code, text[:300]
         except Exception as e:  # 通信エラー
@@ -108,6 +111,7 @@ def extract_text(m):
         if d and d not in parts:
             parts.append(d)
     s = "\n".join(parts)
+    s = re.sub(r"\[[^\]]*\]\(<?https?://[^)\s]*>?\)", " ", s)  # [Tweeted](URL) などのリンク
     s = re.sub(r"https?://\S+", " ", s)
     s = re.sub(r"<a?:\w+:\d+>", " ", s)
     s = re.sub(r"<@[!&]?\d+>|<#\d+>", " ", s)
@@ -146,13 +150,16 @@ def translate(batch):
         '- 説明や前置きは書かず、次の形式の JSON 配列だけを返す: [{"i":0,"ja":"..."}]\n\n'
         + json.dumps(items, ensure_ascii=False)
     )
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{MODEL}:generateContent"
-    code, res = http("POST", url, {"x-goog-api-key": GKEY}, {
-        "contents": [{"parts": [{"text": prompt}]}],
-        "generationConfig": {"temperature": 0.2, "responseMimeType": "application/json"},
-    })
+    for model in MODELS:  # 混雑などで失敗したら別のモデルで再試行
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+        code, res = http("POST", url, {"x-goog-api-key": GKEY}, {
+            "contents": [{"parts": [{"text": prompt}]}],
+            "generationConfig": {"temperature": 0.2, "responseMimeType": "application/json"},
+        })
+        if code == 200:
+            break
+        print(f"Gemini エラー {model} {code} {str(res)[:150]}")
     if code != 200:
-        print(f"Gemini エラー {code} {res}")
         return None
     try:
         arr = json.loads(res["candidates"][0]["content"]["parts"][0]["text"])
