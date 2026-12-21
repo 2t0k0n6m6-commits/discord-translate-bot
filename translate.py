@@ -115,6 +115,7 @@ def extract_text(m):
     s = re.sub(r"https?://\S+", " ", s)
     s = re.sub(r"<a?:\w+:\d+>", " ", s)
     s = re.sub(r"<@[!&]?\d+>|<#\d+>", " ", s)
+    s = re.sub(r"\\([\\_*.~`|>\-\[\]()#+!])", r"\1", s)  # Markdown のエスケープ記号を外す
     s = re.sub(r"[ \t]+", " ", s)
     s = re.sub(r"\n{3,}", "\n\n", s)
     return s.strip()
@@ -141,8 +142,22 @@ def similarity(a, b):
     return len(A & B) / u if u else 0.0
 
 
+def split_message(text, limit=1900):
+    """Discord の文字数上限に収まるよう、段落や文の区切りで分割する。"""
+    chunks = []
+    while len(text) > limit:
+        cut = max(text.rfind("\n", 0, limit), text.rfind("。", 0, limit) + 1)
+        if cut <= 0:
+            cut = limit
+        chunks.append(text[:cut].rstrip())
+        text = text[cut:].lstrip()
+    if text:
+        chunks.append(text)
+    return chunks
+
+
 def translate(batch):
-    items = [{"i": i, "text": it["text"][:1500]} for i, it in enumerate(batch)]
+    items = [{"i": i, "text": it["text"][:4000]} for i, it in enumerate(batch)]
     prompt = (
         "次の投稿を自然な日本語に翻訳してください。\n"
         "- ティッカー（$NVDA など）、会社名、数値、単位、ハッシュタグ、@ユーザー名はそのまま残す。\n"
@@ -221,21 +236,22 @@ def main():
         for it, ja in zip(batch, out):
             if not ja:
                 continue
+            if not is_japanese(ja):  # 訳されずに原文のまま返ってきたものは出さない
+                print(f"未翻訳のため除外 {it['name']} {it['id']}")
+                continue
             done += 1
             if DRY:
                 print(f"\n[試運転] {it['name']} {it['id']}\n原文: {it['text'][:150]}\n訳文: {ja}")
                 continue
-            content = "🌐 " + ja
-            if len(content) > 1900:
-                content = content[:1900] + "…"
-            code, res = discord("POST", f"/channels/{it['ch']}/messages", {
-                "content": content,
-                "message_reference": {"message_id": it["id"], "fail_if_not_exists": False},
-                "allowed_mentions": {"parse": []},
-            })
-            if code >= 300:
-                print(f"投稿失敗 {it['name']} {code} {res}")
-            time.sleep(0.5)
+            for k, chunk in enumerate(split_message("🌐 " + ja)):
+                body = {"content": chunk, "allowed_mentions": {"parse": []}}
+                if k == 0:  # 最初の1通だけ、元の投稿への返信にする
+                    body["message_reference"] = {"message_id": it["id"], "fail_if_not_exists": False}
+                code, res = discord("POST", f"/channels/{it['ch']}/messages", body)
+                if code >= 300:
+                    print(f"投稿失敗 {it['name']} {code} {res}")
+                    break
+                time.sleep(0.5)
     print(f"\n完了: 翻訳 {done}件（{'試運転' if DRY else '投稿済み'}）")
 
 
