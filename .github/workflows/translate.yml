@@ -25,5 +25,5 @@ jobs:
           DISCORD_BOT_TOKEN: ${{ secrets.DISCORD_BOT_TOKEN }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           DRY_RUN: ${{ github.event.inputs.dry_run || 'false' }}
-          WINDOW_MINUTES: "30"
+          WINDOW_MINUTES: "180"
         run: python3 translate.py
