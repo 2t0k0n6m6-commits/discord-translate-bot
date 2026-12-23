@@ -70,18 +70,24 @@ def http(method, url, headers=None, body=None):
     if data is not None:
         h["Content-Type"] = "application/json"
     req = urllib.request.Request(url, data=data, headers=h, method=method)
-    for attempt in range(3):
+    for attempt in range(5):
         try:
             with urllib.request.urlopen(req, timeout=60) as r:
                 return r.status, json.loads(r.read().decode() or "null")
         except urllib.error.HTTPError as e:
             text = e.read().decode(errors="replace")
-            if e.code == 429 and attempt < 2:  # 回数制限なら待って再試行
+            if e.code == 429 and attempt < 4:  # 回数制限なら待って再試行
                 try:
-                    wait = float(json.loads(text).get("retry_after", 2))
+                    wait = float(json.loads(text).get("retry_after"))
                 except Exception:
-                    wait = 2
-                time.sleep(min(wait, 30) + 0.5)
+                    try:
+                        wait = float(e.headers.get("Retry-After"))
+                    except Exception:
+                        wait = 0
+                if wait <= 0:
+                    # Cloudflare の 1015 などは Discord のみ間隔を広げながら待つ
+                    wait = 5 * (2 ** attempt) if url.startswith(DISCORD) else 2
+                time.sleep(min(wait, 60) + 0.5)
                 continue
             if e.code in (500, 502, 503, 504) and attempt < 2:  # 混雑なら少し待って再試行
                 time.sleep(5 * (attempt + 1))
@@ -193,6 +199,9 @@ def main():
     if not TOKEN or not GKEY:
         sys.exit("DISCORD_BOT_TOKEN と GEMINI_API_KEY を設定してください")
     code, me = discord("GET", "/users/@me")
+    if code == 429:
+        print(f"Discord の一時的な回数制限のため、今回は見送ります（次回に取得）: {me}")
+        return
     if code != 200:
         sys.exit(f"ボットの情報を取得できません: {code} {me}")
     bot_id = me["id"]
@@ -202,6 +211,7 @@ def main():
     queue, seen = [], []
     for ch, name in CHANNEL_IDS.items():
         code, msgs = discord("GET", f"/channels/{ch}/messages?limit=50")
+        time.sleep(0.25)
         if code != 200:
             print(f"取得失敗 {name} {code} {msgs}")
             continue
