@@ -63,24 +63,24 @@ class TestResolveChannels(unittest.TestCase):
                 return 200, [{"id": "g1"}]
             if path == "/guilds/g1/channels":
                 return 200, [
-                    {"id": "100", "name": "ai", "type": 4},  # カテゴリは無視
+                    {"id": "100", "name": "┣-ai", "type": 4},  # カテゴリは無視
                     {"id": "101", "name": "🤪外国人あおり", "type": 0},
-                    {"id": "102", "name": "AI", "type": 0},  # 大文字小文字を区別しない
-                    {"id": "103", "name": "ai情報", "type": 5},  # アナウンスチャンネルも対象
-                    {"id": "104", "name": "ai", "type": 2},  # ボイスチャンネルは無視
+                    {"id": "102", "name": "┣-AI", "type": 0},  # 大文字小文字を区別しない
+                    {"id": "103", "name": "ai公式", "type": 5},  # アナウンスチャンネルも対象
+                    {"id": "104", "name": "┣-ai", "type": 2},  # ボイスチャンネルは無視
                     {"id": "999", "name": "その他", "type": 0},
                 ]
             return 404, {}
 
         base = {"111": "既存"}
-        resolved = tr.resolve_channels(base, ["🤪外国人あおり", "ai", "ai情報"], discord_fn=fake_discord)
+        resolved = tr.resolve_channels(base, ["🤪外国人あおり", "┣-ai", "ai公式"], discord_fn=fake_discord)
         self.assertEqual(
             resolved,
             {
                 "111": "既存",
                 "101": "🤪外国人あおり",
-                "102": "ai",
-                "103": "ai情報",
+                "102": "┣-ai",
+                "103": "ai公式",
             },
         )
 

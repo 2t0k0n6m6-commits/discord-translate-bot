@@ -51,8 +51,8 @@ CHANNEL_IDS = {
 # チャンネル名からIDを自動解決して監視対象に追加するチャンネル
 CHANNEL_NAMES = [
     "🤪外国人あおり",
-    "ai",
-    "ai情報",
+    "┣-ai",
+    "ai公式",
 ]
 
 TEXT_CHANNEL_TYPES = {0, 5}  # 0: GUILD_TEXT, 5: GUILD_ANNOUNCEMENT
