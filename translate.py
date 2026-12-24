@@ -52,6 +52,10 @@ MAX_PER_RUN = 80          # 1回の実行で翻訳する最大件数
 BATCH_SIZE = 10           # Gemini 1回あたりにまとめる件数
 MIN_LEN_LATIN = 25        # 短い投稿を飛ばす文字数（英語など）
 MIN_LEN_CJK = 12          # 同（漢字・ハングルを含む投稿）
+SUMMARY_MIN_LEN_LATIN = 260  # この文字数以上の長文（英語など）のみ1行要約を付与
+SUMMARY_MIN_LEN_CJK = 130    # 同（漢字・ハングルを含む投稿）
+EMBED_COLOR = 0x2B7DE9    # Embed 左帯カラー（落ち着いたブルー）
+EMBED_DESC_LIMIT = 3800   # Discord Embed description 上限(4096)に対する安全上限
 DEDUP_SIMILARITY = 0.8    # この割合以上似ている投稿は重複とみなす
 DISCORD = "https://discord.com/api/v10"
 DISCORD_EPOCH = 1420070400000
@@ -136,6 +140,12 @@ def too_short(s):
     return len(s) < (MIN_LEN_CJK if cjk else MIN_LEN_LATIN)
 
 
+def needs_summary(s):
+    """長文投稿のみ1行要約の対象にする（短文のトークン消費を抑える）。"""
+    cjk = re.search(r"[\u4E00-\u9FFF\uAC00-\uD7AF]", s) is not None
+    return len(s) >= (SUMMARY_MIN_LEN_CJK if cjk else SUMMARY_MIN_LEN_LATIN)
+
+
 def normalize(s):
     s = re.sub(r"\s+", " ", s.lower())
     return re.sub(r"[^\w\u00C0-\uFFFF ]", "", s).strip()[:60]
@@ -148,7 +158,7 @@ def similarity(a, b):
     return len(A & B) / u if u else 0.0
 
 
-def split_message(text, limit=1900):
+def split_message(text, limit=EMBED_DESC_LIMIT):
     """Discord の文字数上限に収まるよう、段落や文の区切りで分割する。"""
     chunks = []
     while len(text) > limit:
@@ -162,13 +172,68 @@ def split_message(text, limit=1900):
     return chunks
 
 
+def clean_formatted_text(text):
+    """訳文の余分な空行・空白を整える。"""
+    s = str(text or "").replace("\r\n", "\n").strip()
+    s = re.sub(r"\n{3,}", "\n\n", s)
+    return s
+
+
+def build_embed_payloads(ja, summary="", ch_name="", reply_to_id=None):
+    """翻訳結果を PC・スマホ両対応の Discord Embed 返信ペイロードへ整形する。"""
+    body_text = clean_formatted_text(ja)
+    summary_text = clean_formatted_text(summary).replace("\n", " ").strip()
+    if summary_text:
+        full_text = f"> 📌 **要点**：{summary_text}\n\n{body_text}"
+    else:
+        full_text = body_text
+
+    chunks = split_message(full_text, limit=EMBED_DESC_LIMIT)
+    total = len(chunks)
+    payloads = []
+    for k, chunk in enumerate(chunks):
+        footer_parts = ["🌐 自動翻訳"]
+        if ch_name:
+            footer_parts.append(ch_name)
+        footer_text = "｜".join(footer_parts)
+        if total > 1:
+            footer_text += f" ({k + 1}/{total})"
+
+        embed = {
+            "description": chunk,
+            "color": EMBED_COLOR,
+            "footer": {"text": footer_text},
+        }
+        body = {
+            "embeds": [embed],
+            "allowed_mentions": {"parse": []},
+        }
+        if k == 0 and reply_to_id:  # 最初の1通だけ、元の投稿への返信にする
+            body["message_reference"] = {
+                "message_id": reply_to_id,
+                "fail_if_not_exists": False,
+            }
+        payloads.append(body)
+    return payloads
+
+
 def translate(batch):
-    items = [{"i": i, "text": it["text"][:4000]} for i, it in enumerate(batch)]
+    items = [
+        {
+            "i": i,
+            "long": needs_summary(it["text"]),
+            "text": it["text"][:4000],
+        }
+        for i, it in enumerate(batch)
+    ]
     prompt = (
-        "次の投稿を自然な日本語に翻訳してください。\n"
+        "次の投稿を自然で読みやすい日本語に翻訳・整形してください。\n"
         "- ティッカー（$NVDA など）、会社名、数値、単位、ハッシュタグ、@ユーザー名はそのまま残す。\n"
-        "- すでに日本語の場合、または翻訳する意味がない場合は ja を空文字にする。\n"
-        '- 説明や前置きは書かず、次の形式の JSON 配列だけを返す: [{"i":0,"ja":"..."}]\n\n'
+        "- 重要な数値（売上・利益・増減率・価格・目標株価など）や結論の要点だけを **太字** にする（過剰にしない）。\n"
+        "- 複数の話題や項目がある投稿は、適切に段落分け（空行）や箇条書き（・）を使ってスマホでも読みやすくする。Markdown の表（|）は使わない。\n"
+        "- long が true の項目のみ、summary に 40〜60 文字程度の簡潔な1行要約を入れる。long が false の項目は summary を空文字にする。\n"
+        "- すでに日本語の場合、または翻訳する意味がない場合は ja と summary を空文字にする。\n"
+        '- 説明や前置きは書かず、次の形式の JSON 配列だけを返す: [{"i":0,"summary":"...","ja":"..."}]\n\n'
         + json.dumps(items, ensure_ascii=False)
     )
     for model in MODELS:  # 混雑などで失敗したら別のモデルで再試行
@@ -187,11 +252,13 @@ def translate(batch):
     except Exception as e:
         print(f"Gemini 解析エラー {e}")
         return None
-    out = [""] * len(batch)
+    out = [{"ja": "", "summary": ""} for _ in batch]
     for o in arr:
         i = o.get("i") if isinstance(o, dict) else None
         if isinstance(i, int) and 0 <= i < len(out):
-            out[i] = str(o.get("ja") or "").strip()
+            ja = str(o.get("ja") or "").strip()
+            summary = str(o.get("summary") or "").strip() if items[i]["long"] else ""
+            out[i] = {"ja": ja, "summary": summary}
     return out
 
 
@@ -243,7 +310,9 @@ def main():
         out = translate(batch)
         if out is None:
             continue
-        for it, ja in zip(batch, out):
+        for it, res_item in zip(batch, out):
+            ja = res_item["ja"]
+            summary = res_item["summary"]
             if not ja:
                 continue
             if not is_japanese(ja):  # 訳されずに原文のまま返ってきたものは出さない
@@ -251,12 +320,16 @@ def main():
                 continue
             done += 1
             if DRY:
-                print(f"\n[試運転] {it['name']} {it['id']}\n原文: {it['text'][:150]}\n訳文: {ja}")
+                sum_line = f"\n要点: {summary}" if summary else ""
+                print(f"\n[試運転] {it['name']} {it['id']}\n原文: {it['text'][:150]}{sum_line}\n訳文: {ja}")
                 continue
-            for k, chunk in enumerate(split_message("🌐 " + ja)):
-                body = {"content": chunk, "allowed_mentions": {"parse": []}}
-                if k == 0:  # 最初の1通だけ、元の投稿への返信にする
-                    body["message_reference"] = {"message_id": it["id"], "fail_if_not_exists": False}
+            payloads = build_embed_payloads(
+                ja=ja,
+                summary=summary,
+                ch_name=it["name"],
+                reply_to_id=it["id"],
+            )
+            for body in payloads:
                 code, res = discord("POST", f"/channels/{it['ch']}/messages", body)
                 if code >= 300:
                     print(f"投稿失敗 {it['name']} {code} {res}")
