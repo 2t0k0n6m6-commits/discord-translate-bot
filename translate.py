@@ -48,6 +48,15 @@ CHANNEL_IDS = {
     "1516846340863164546": "中国人",
 }
 
+# チャンネル名からIDを自動解決して監視対象に追加するチャンネル
+CHANNEL_NAMES = [
+    "🤪外国人あおり",
+    "ai",
+    "ai情報",
+]
+
+TEXT_CHANNEL_TYPES = {0, 5}  # 0: GUILD_TEXT, 5: GUILD_ANNOUNCEMENT
+
 MAX_PER_RUN = 80          # 1回の実行で翻訳する最大件数
 BATCH_SIZE = 10           # Gemini 1回あたりにまとめる件数
 MIN_LEN_LATIN = 25        # 短い投稿を飛ばす文字数（英語など）
@@ -262,6 +271,45 @@ def translate(batch):
     return out
 
 
+def resolve_channels(base_channels, target_names, discord_fn=discord):
+    """CHANNEL_IDS に加え、CHANNEL_NAMES に一致するチャンネルを Discord API から自動取得して統合する。"""
+    channels = dict(base_channels)
+    targets = {name.strip().lower(): name.strip() for name in target_names if name and name.strip()}
+    if not targets:
+        return channels
+
+    code, guilds = discord_fn("GET", "/users/@me/guilds")
+    if code != 200 or not isinstance(guilds, list):
+        print(f"サーバー一覧の取得失敗（名前指定チャンネルはスキップ）: {code}")
+        return channels
+
+    matched_keys = set()
+    for guild in guilds:
+        gid = guild.get("id")
+        if not gid:
+            continue
+        time.sleep(0.25)
+        c_code, g_channels = discord_fn("GET", f"/guilds/{gid}/channels")
+        if c_code != 200 or not isinstance(g_channels, list):
+            print(f"チャンネル一覧の取得失敗 guild={gid} code={c_code}")
+            continue
+        for ch in g_channels:
+            if ch.get("type") not in TEXT_CHANNEL_TYPES:
+                continue
+            ch_id = str(ch.get("id") or "")
+            ch_name = str(ch.get("name") or "").strip()
+            key = ch_name.lower()
+            if ch_id and key in targets:
+                matched_keys.add(key)
+                if ch_id not in channels:
+                    channels[ch_id] = targets[key]
+
+    for key, orig_name in targets.items():
+        if key not in matched_keys:
+            print(f"チャンネル未検出: {orig_name}")
+    return channels
+
+
 def main():
     if not TOKEN or not GKEY:
         sys.exit("DISCORD_BOT_TOKEN と GEMINI_API_KEY を設定してください")
@@ -275,8 +323,9 @@ def main():
     now_ms = time.time() * 1000
     cutoff = now_ms - WINDOW_MIN * 60 * 1000
 
+    channels = resolve_channels(CHANNEL_IDS, CHANNEL_NAMES)
     queue, seen = [], []
-    for ch, name in CHANNEL_IDS.items():
+    for ch, name in channels.items():
         code, msgs = discord("GET", f"/channels/{ch}/messages?limit=50")
         time.sleep(0.25)
         if code != 200:

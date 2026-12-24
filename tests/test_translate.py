@@ -56,5 +56,42 @@ class TestTranslateFormatting(unittest.TestCase):
             self.assertLessEqual(len(p["embeds"][0]["description"]), 4096)
 
 
+class TestResolveChannels(unittest.TestCase):
+    def test_resolve_channels_matches_text_and_announcement(self) -> None:
+        def fake_discord(method, path, body=None):
+            if path == "/users/@me/guilds":
+                return 200, [{"id": "g1"}]
+            if path == "/guilds/g1/channels":
+                return 200, [
+                    {"id": "100", "name": "ai", "type": 4},  # カテゴリは無視
+                    {"id": "101", "name": "🤪外国人あおり", "type": 0},
+                    {"id": "102", "name": "AI", "type": 0},  # 大文字小文字を区別しない
+                    {"id": "103", "name": "ai情報", "type": 5},  # アナウンスチャンネルも対象
+                    {"id": "104", "name": "ai", "type": 2},  # ボイスチャンネルは無視
+                    {"id": "999", "name": "その他", "type": 0},
+                ]
+            return 404, {}
+
+        base = {"111": "既存"}
+        resolved = tr.resolve_channels(base, ["🤪外国人あおり", "ai", "ai情報"], discord_fn=fake_discord)
+        self.assertEqual(
+            resolved,
+            {
+                "111": "既存",
+                "101": "🤪外国人あおり",
+                "102": "ai",
+                "103": "ai情報",
+            },
+        )
+
+    def test_resolve_channels_keeps_base_on_duplicate_or_error(self) -> None:
+        def fail_discord(method, path, body=None):
+            return 500, "error"
+
+        base = {"111": "既存"}
+        resolved = tr.resolve_channels(base, ["ai"], discord_fn=fail_discord)
+        self.assertEqual(resolved, {"111": "既存"})
+
+
 if __name__ == "__main__":
     unittest.main()
